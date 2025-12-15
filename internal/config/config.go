@@ -147,7 +147,7 @@ func (c *Config) loadMySQLConfig() error {
 	c.MySQL.Port = port
 
 	c.MySQL.User = getEnvString("MYSQL_USER", "root")
-	c.MySQL.Password = getEnvString("MYSQL_PASSWORD", "")
+	c.MySQL.Password = getEnvString("MYSQL_PASSWORD", "123456")
 	c.MySQL.Database = getEnvString("MYSQL_DATABASE", "cloud_storage")
 
 	maxOpenConns, err := getEnvInt("MYSQL_MAX_OPEN_CONNS", 100)
