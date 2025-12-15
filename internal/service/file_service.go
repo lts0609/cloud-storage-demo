@@ -17,6 +17,11 @@ import (
 // FileService 文件服务接口
 // 定义文件相关的业务逻辑操作
 type FileService interface {
+	// UploadFile 文件上传接口
+	// 仅接收一个完整文件的流和元信息，在内部自动完成分块上传流程
+	// 适合不需要断点续传、只需“一次性上传完成”的场景
+	UploadFile(ctx context.Context, fileName string, fileSize int64, mimeType string, reader io.Reader) (*model.File, error)
+
 	// InitUpload 初始化文件上传
 	// 创建文件记录和分块记录，返回上传信息
 	InitUpload(ctx context.Context, fileName string, fileSize int64, mimeType string) (*UploadInfo, error)
@@ -127,6 +132,154 @@ func NewFileService(
 		storage:   storage,
 		cfg:       cfg,
 	}
+}
+
+// UploadFile 文件上传接口
+// 仅接收一个完整文件的流和元信息，在内部自动完成分块上传流程
+//
+// 参数:
+//   - ctx: 上下文对象
+//   - fileName: 文件名
+//   - fileSize: 文件大小（字节）
+//   - mimeType: MIME类型
+//   - reader: 文件数据读取器（流式）
+//
+// 返回:
+//   - *model.File: 上传完成后的文件信息
+//   - error: 上传失败时返回错误
+func (s *fileService) UploadFile(ctx context.Context, fileName string, fileSize int64, mimeType string, reader io.Reader) (*model.File, error) {
+	// 1. 基本校验
+	if fileSize <= 0 {
+		return nil, fmt.Errorf("文件大小必须大于0")
+	}
+	if fileSize > s.cfg.Upload.MaxFileSize {
+		return nil, fmt.Errorf("文件大小超过限制: %d > %d", fileSize, s.cfg.Upload.MaxFileSize)
+	}
+
+	// 2. 计算分块数量
+	chunkSize := s.cfg.Upload.ChunkSize
+	chunkCount := int(math.Ceil(float64(fileSize) / float64(chunkSize)))
+
+	// 3. 在事务中创建文件记录和所有分块元数据
+	var file *model.File
+	err := s.fileRepo.WithTransaction(ctx, func(tx *gorm.DB) error {
+		// 创建文件记录，初始状态为 uploading
+		file = &model.File{
+			Name:       fileName,
+			Size:       fileSize,
+			MimeType:   mimeType,
+			ChunkCount: chunkCount,
+			Status:     model.FileStatusUploading,
+		}
+
+		if err := tx.Create(file).Error; err != nil {
+			return fmt.Errorf("创建文件记录失败: %w", err)
+		}
+
+		// 创建分块记录
+		for i := 0; i < chunkCount; i++ {
+			// 计算当前分块的大小（最后一个分块可能小于chunkSize）
+			currentChunkSize := chunkSize
+			if i == chunkCount-1 {
+				currentChunkSize = fileSize - int64(i)*chunkSize
+			}
+
+			// 生成对象键
+			objectKey := fmt.Sprintf("chunks/%s/%d", file.ID, i)
+
+			chunk := &model.Chunk{
+				FileID:    file.ID,
+				Index:     i,
+				Size:      currentChunkSize,
+				ObjectKey: objectKey,
+				Status:    model.ChunkStatusPending,
+			}
+
+			if err := tx.Create(chunk).Error; err != nil {
+				return fmt.Errorf("创建分块记录失败: %w", err)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. 顺序读取输入流并上传每个分块
+	// 为了保证和元数据一致，这里再次从数据库中按顺序取出所有分块
+	chunks, err := s.chunkRepo.GetByFileID(ctx, file.ID)
+	if err != nil {
+		return nil, fmt.Errorf("获取分块列表失败: %w", err)
+	}
+
+	// 防御性校验
+	if len(chunks) != chunkCount {
+		return nil, fmt.Errorf("分块数量不匹配: 期望 %d, 实际 %d", chunkCount, len(chunks))
+	}
+
+	for _, chunk := range chunks {
+		// 使用 LimitReader 保证每次只从总流中读取当前分块大小的数据
+		limitedReader := io.LimitReader(reader, chunk.Size)
+
+		// 将当前分块流式写入对象存储
+		if err := s.storage.PutObject(ctx, chunk.ObjectKey, limitedReader, chunk.Size, file.MimeType); err != nil {
+			return nil, fmt.Errorf("上传分块到对象存储失败 [index=%d]: %w", chunk.Index, err)
+		}
+
+		// 上传成功后标记该分块为 uploaded
+		chunk.Status = model.ChunkStatusUploaded
+		if err := s.chunkRepo.Update(ctx, chunk); err != nil {
+			return nil, fmt.Errorf("更新分块状态失败 [index=%d]: %w", chunk.Index, err)
+		}
+	}
+
+	// 5. 校验所有分块状态并标记文件为 completed
+	// 重新读取以确保状态一致（也可复用上面的切片，这里更偏保守一些）
+	chunks, err = s.chunkRepo.GetByFileID(ctx, file.ID)
+	if err != nil {
+		return nil, fmt.Errorf("获取分块列表失败: %w", err)
+	}
+	if len(chunks) != file.ChunkCount {
+		return nil, fmt.Errorf("分块数量不匹配: 期望 %d, 实际 %d", file.ChunkCount, len(chunks))
+	}
+
+	for _, chunk := range chunks {
+		if !chunk.IsUploaded() {
+			return nil, fmt.Errorf("分块 %d 未上传完成", chunk.Index)
+		}
+	}
+
+	// 可选：抽样验证对象存储中的数据是否存在（首尾分块）
+	if len(chunks) > 0 {
+		first := chunks[0]
+		exists, err := s.storage.ObjectExists(ctx, first.ObjectKey)
+		if err != nil {
+			return nil, fmt.Errorf("验证分块失败: %w", err)
+		}
+		if !exists {
+			return nil, fmt.Errorf("分块不存在: %s", first.ObjectKey)
+		}
+
+		if len(chunks) > 1 {
+			last := chunks[len(chunks)-1]
+			exists, err = s.storage.ObjectExists(ctx, last.ObjectKey)
+			if err != nil {
+				return nil, fmt.Errorf("验证分块失败: %w", err)
+			}
+			if !exists {
+				return nil, fmt.Errorf("分块不存在: %s", last.ObjectKey)
+			}
+		}
+	}
+
+	// 6. 更新文件状态为 completed
+	file.Status = model.FileStatusCompleted
+	if err := s.fileRepo.Update(ctx, file); err != nil {
+		return nil, fmt.Errorf("更新文件状态失败: %w", err)
+	}
+
+	return file, nil
 }
 
 // InitUpload 初始化文件上传

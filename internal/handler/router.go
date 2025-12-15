@@ -19,13 +19,10 @@ func SetupRouter(r *gin.Engine, fileService service.FileService) {
 	// API路由组
 	api := r.Group("/api")
 	{
-		// 文件上传相关路由
+		// 文件上传相关路由：对外只暴露一个文件上传接口
 		upload := api.Group("/files/upload")
 		{
-			upload.POST("/init", fileHandler.InitUpload)         // 初始化上传
-			upload.POST("/chunk", fileHandler.UploadChunk)       // 上传分块
-			upload.POST("/complete", fileHandler.CompleteUpload) // 完成上传
-			upload.POST("/abort", fileHandler.AbortUpload)       // 取消上传
+			upload.POST("", fileHandler.UploadFile) // 文件上传（单一接口）
 		}
 
 		// 文件管理相关路由

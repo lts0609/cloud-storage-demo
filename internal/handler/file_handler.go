@@ -29,6 +29,66 @@ func NewFileHandler(fileService service.FileService) *FileHandler {
 	}
 }
 
+// UploadFile 文件上传接口
+// POST /api/files/upload
+//
+// 请求:
+//
+//	Content-Type: multipart/form-data
+//	file: [binary data]
+//
+// 响应:
+//
+//	{
+//	  "code": 0,
+//	  "message": "success",
+//	  "data": {
+//	    "id": "uuid",
+//	    "name": "example.txt",
+//	    "size": 10485760,
+//	    "mime_type": "text/plain",
+//	    "chunk_count": 1,
+//	    "status": "completed",
+//	    ...
+//	  }
+//	}
+//
+// 该接口对客户端只暴露一个文件上传入口，内部会自动完成初始化、分块上传和完成上传等流程。
+func (h *FileHandler) UploadFile(c *gin.Context) {
+	// 从multipart表单中获取文件
+	fileHeader, err := c.FormFile("file")
+	if err != nil {
+		ErrorResponse(c, http.StatusBadRequest, "INVALID_REQUEST", "文件不能为空: "+err.Error())
+		return
+	}
+
+	// 打开文件（流式传输）
+	src, err := fileHeader.Open()
+	if err != nil {
+		ErrorResponse(c, http.StatusInternalServerError, "READ_FILE_FAILED", err.Error())
+		return
+	}
+	defer src.Close()
+
+	// 从请求头中获取MIME类型（如果有），否则留空由服务层处理/存储
+	mimeType := fileHeader.Header.Get("Content-Type")
+
+	// 调用服务层的上传接口，在内部完成分块和合并逻辑
+	file, err := h.fileService.UploadFile(
+		c.Request.Context(),
+		fileHeader.Filename,
+		fileHeader.Size,
+		mimeType,
+		src,
+	)
+	if err != nil {
+		ErrorResponse(c, http.StatusInternalServerError, "UPLOAD_FILE_FAILED", err.Error())
+		return
+	}
+
+	SuccessResponse(c, file)
+}
+
 // InitUploadRequest 初始化上传请求
 type InitUploadRequest struct {
 	// FileName 文件名
